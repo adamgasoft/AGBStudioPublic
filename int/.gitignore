@@ -1,0 +1,15 @@
+# Integration tree generated/transient artifacts
+*.pdb
+*.ilk
+*.obj
+*.pch
+*.ipch
+*.tlog
+*.lastbuildstate
+*.log
+*.tmp
+*.bak
+
+# Local patch scratch
+*.rej
+*.orig

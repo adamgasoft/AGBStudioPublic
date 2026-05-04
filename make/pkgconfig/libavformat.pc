@@ -1,0 +1,14 @@
+prefix=@AGBSTUDIO_DEPS_PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: libavformat
+Description: FFmpeg container format library
+Version: 61.1.100
+Requires: 
+Requires.private: libavcodec >= 61.3.100, libavutil >= 59.8.100
+Conflicts:
+Libs: -L${libdir}  -lavformat 
+Libs.private: ws2_32.lib
+Cflags: -I${includedir}

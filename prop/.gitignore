@@ -1,0 +1,30 @@
+# Proprietary tree local/generated artifacts
+node_modules/
+dist/
+build/
+coverage/
+.nyc_output/
+
+# Runtime/test database transient files
+*.db-shm
+*.db-wal
+*.sqlite-shm
+*.sqlite-wal
+
+# Compiler/build outputs
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.obj
+*.pch
+*.ipch
+*.tlog
+*.lastbuildstate
+
+# Logs/temp
+*.log
+*.tmp
+*.bak

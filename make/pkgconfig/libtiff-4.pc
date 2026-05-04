@@ -1,0 +1,11 @@
+prefix=@AGBSTUDIO_DEPS_PREFIX@
+exec_prefix=@AGBSTUDIO_DEPS_PREFIX@
+libdir=@AGBSTUDIO_DEPS_PREFIX@/lib
+includedir=@AGBSTUDIO_DEPS_PREFIX@/include
+
+Name: libtiff
+Description:  Tag Image File Format (TIFF) library.
+Version: 4.1.0
+Libs: -L@AGBSTUDIO_DEPS_PREFIX@/lib -ltiff
+Libs.private: 
+Cflags: -I@AGBSTUDIO_DEPS_PREFIX@/include

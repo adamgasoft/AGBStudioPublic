@@ -1,0 +1,40 @@
+# Build and package outputs under make
+build/
+BIN/
+SETUP/
+stage/
+output/
+
+# Binaries and packages
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.msi
+*.cab
+*.zip
+*.7z
+*.tar
+*.gz
+
+# Build intermediates
+*.obj
+*.pch
+*.ipch
+*.tlog
+*.lastbuildstate
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+build.ninja
+.ninja_*
+rules.ninja
+
+# Logs/temp
+*.log
+*.tmp
+*.bak
+*-help.txt
