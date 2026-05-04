@@ -2179,7 +2179,8 @@ void ModelObject::process_volume_cut(ModelVolume *            volume,
                         const Transform3d &      cut_matrix,
                         ModelObjectCutAttributes attributes,
                         TriangleMesh &           upper_mesh,
-                        TriangleMesh &           lower_mesh)
+                        TriangleMesh &           lower_mesh,
+                        CutMeshProvenance *      provenance)
 {
     const auto volume_matrix = volume->get_matrix();
 
@@ -2195,7 +2196,7 @@ void ModelObject::process_volume_cut(ModelVolume *            volume,
     mesh.transform(invert_cut_matrix * instance_matrix * volume_matrix, true);
 
     indexed_triangle_set upper_its, lower_its;
-    cut_mesh(mesh.its, 0.0f, &upper_its, &lower_its);
+    cut_mesh(mesh.its, 0.0f, &upper_its, &lower_its, true, provenance);
     if (attributes.has(ModelObjectCutAttribute::KeepUpper))
         upper_mesh = TriangleMesh(upper_its);
     if (attributes.has(ModelObjectCutAttribute::KeepLower))
@@ -2213,27 +2214,47 @@ void ModelObject::process_solid_part_cut(ModelVolume *            volume,
                                          ModelObject *            lower,
                                          Vec3d &                  local_displace)
 {
-    // Perform cut
+    // Perform cut. Capture provenance so cap (newly-created cut-surface) triangles
+    // can be marked on the resulting volumes via `exterior_facets`. Without this,
+    // the ColorCut appearance-transfer pipeline cannot identify cap triangles for
+    // angled cuts and falls back to nearest-source colouring, producing the
+    // chequer-board pattern reported on -38/-32 degree planar cuts.
     TriangleMesh upper_mesh, lower_mesh;
-    process_volume_cut(volume, instance_matrix, cut_matrix, attributes, upper_mesh, lower_mesh);
+    CutMeshProvenance provenance;
+    process_volume_cut(volume, instance_matrix, cut_matrix, attributes, upper_mesh, lower_mesh, &provenance);
+
+    auto mark_exterior_facets = [volume](ModelVolume *target_volume,
+                                         const std::vector<CutMeshFacetProvenance> &facet_provenance) {
+        if (target_volume == nullptr)
+            return;
+        target_volume->exterior_facets.reset();
+        target_volume->exterior_facets.reserve(static_cast<int>(facet_provenance.size()));
+        for (size_t triangle_index = 0; triangle_index < facet_provenance.size(); ++triangle_index) {
+            const CutMeshFacetProvenance &fp = facet_provenance[triangle_index];
+            bool mark_triangle = fp.is_cap;
+            if (!mark_triangle && fp.source_facet >= 0) {
+                const std::string carried = volume->exterior_facets.get_triangle_as_string(fp.source_facet);
+                mark_triangle = !carried.empty();
+            }
+            if (mark_triangle)
+                target_volume->exterior_facets.set_triangle_from_string(static_cast<int>(triangle_index), "1");
+        }
+        target_volume->exterior_facets.shrink_to_fit();
+    };
 
     // Add required cut parts to the objects
     if (attributes.has(ModelObjectCutAttribute::CutToParts)) {
         add_cut_volume(upper_mesh, upper, volume, cut_matrix, "_A");
         if (!upper_mesh.empty()) {
             upper->volumes.back()->reset_from_upper();
-            if (appearance_snapshot)
-                ColorCut::IntegrationBridge::reapply_after_mesh_repair(*appearance_snapshot, *volume, static_cast<int>(instance), *upper->volumes.back());
-            else
-                ColorCut::IntegrationBridge::reapply_after_mesh_repair(*volume, static_cast<int>(instance), *upper->volumes.back());
+            mark_exterior_facets(upper->volumes.back(), provenance.upper_facets);
+            ColorCut::IntegrationBridge::reapply_using_cut_provenance(*volume, *upper->volumes.back(), provenance.upper_facets);
         }
         add_cut_volume(lower_mesh, upper, volume, cut_matrix, "_B");
         if (!lower_mesh.empty()) {
             upper->volumes.back()->cut_info.is_from_upper = false;
-            if (appearance_snapshot)
-                ColorCut::IntegrationBridge::reapply_after_mesh_repair(*appearance_snapshot, *volume, static_cast<int>(instance), *upper->volumes.back());
-            else
-                ColorCut::IntegrationBridge::reapply_after_mesh_repair(*volume, static_cast<int>(instance), *upper->volumes.back());
+            mark_exterior_facets(upper->volumes.back(), provenance.lower_facets);
+            ColorCut::IntegrationBridge::reapply_using_cut_provenance(*volume, *upper->volumes.back(), provenance.lower_facets);
         }
         return;
     }
@@ -2242,20 +2263,16 @@ void ModelObject::process_solid_part_cut(ModelVolume *            volume,
         add_cut_volume(upper_mesh, upper, volume, cut_matrix);
         if (!upper_mesh.empty()) {
             upper->volumes.back()->reset_from_upper();
-            if (appearance_snapshot)
-                ColorCut::IntegrationBridge::reapply_after_mesh_repair(*appearance_snapshot, *volume, static_cast<int>(instance), *upper->volumes.back());
-            else
-                ColorCut::IntegrationBridge::reapply_after_mesh_repair(*volume, static_cast<int>(instance), *upper->volumes.back());
+            mark_exterior_facets(upper->volumes.back(), provenance.upper_facets);
+            ColorCut::IntegrationBridge::reapply_using_cut_provenance(*volume, *upper->volumes.back(), provenance.upper_facets);
         }
     }
 
     if (attributes.has(ModelObjectCutAttribute::KeepLower) && !lower_mesh.empty()) {
         add_cut_volume(lower_mesh, lower, volume, cut_matrix);
         lower->volumes.back()->cut_info.is_from_upper = false;
-        if (appearance_snapshot)
-            ColorCut::IntegrationBridge::reapply_after_mesh_repair(*appearance_snapshot, *volume, static_cast<int>(instance), *lower->volumes.back());
-        else
-            ColorCut::IntegrationBridge::reapply_after_mesh_repair(*volume, static_cast<int>(instance), *lower->volumes.back());
+        mark_exterior_facets(lower->volumes.back(), provenance.lower_facets);
+        ColorCut::IntegrationBridge::reapply_using_cut_provenance(*volume, *lower->volumes.back(), provenance.lower_facets);
 
         // Compute the displacement (in instance coordinates) to be applied to place the upper parts
         // The upper part displacement is set to half of the lower part bounding box

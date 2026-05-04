@@ -175,6 +175,13 @@ static void colorcut_gizmo_log_phase(const std::string &phase_name)
     colorcut_gizmo_log("****************************************");
 }
 
+static void colorcut_gizmo_log_reset()
+{
+    static std::mutex s_mutex;
+    std::lock_guard<std::mutex> lock(s_mutex);
+    std::ofstream out(colorcut_gizmo_log_path(), std::ios::trunc);
+}
+
 static Slic3r::ColorCut::SurfacePlaneDefinition make_surface_plane(const Transform3d &matrix)
 {
     Slic3r::ColorCut::SurfacePlaneDefinition plane;
@@ -268,6 +275,26 @@ static bool all_model_part_volumes_have_preserved_appearance(const ModelObjectPt
     }
 
     return has_model_part;
+}
+
+static bool any_model_part_volume_has_preserved_appearance(const ModelObjectPtrs &objects)
+{
+    Slic3r::ColorCut::ColorCutAttributeRepository &repository = Slic3r::ColorCut::global_color_cut_attribute_repository();
+
+    for (const ModelObject *object : objects) {
+        if (object == nullptr)
+            continue;
+
+        for (const ModelVolume *volume : object->volumes) {
+            if (volume == nullptr || !volume->is_model_part() || volume->is_cut_connector())
+                continue;
+
+            if (count_mmu_tagged_triangles(*volume) > 0 || repository.get_volume_color_data(volume->id().id).has_value())
+                return true;
+        }
+    }
+
+    return false;
 }
 
 const double GLGizmoColorCut::Offset = 20.0;
@@ -1181,6 +1208,40 @@ void GLGizmoColorCut::perform_cut(const Selection& selection)
     Plater *     plater = wxGetApp().plater();
     ModelObject *mo     = plater->model().objects[object_idx];
     if (!mo) return;
+
+    // Reset colorcut.log at the very start of each cut attempt so every run
+    // produces a clean, single-attempt diagnostic trace. All downstream layers
+    // (coordinator, legacy backend, cut-time mesh-repair replay, GUI-level
+    // reapply / marked-surface override) only append to this file.
+    colorcut_gizmo_log_reset();
+    colorcut_gizmo_log_phase("PERFORM_CUT ENTRY");
+    {
+        const Transform3d cut_m = get_cut_matrix(selection);
+        const Vec3d cut_origin = cut_m * Vec3d::Zero();
+        const Vec3d cut_normal = cut_m.linear() * Vec3d::UnitZ();
+        const Vec3d euler = Geometry::extract_euler_angles(cut_m);
+        std::ostringstream stream;
+        stream << "object: '" << mo->name << "'"
+               << "\nobject_index: " << object_idx
+               << "\ninstance_index: " << instance_idx
+               << "\ncut_mode: " << static_cast<int>(m_cut_mode)
+               << "\nkeep_upper: " << (m_keep_upper ? "TRUE" : "FALSE")
+               << "\nkeep_lower: " << (m_keep_lower ? "TRUE" : "FALSE")
+               << "\ncut_to_parts: " << (m_cut_to_parts ? "TRUE" : "FALSE")
+               << "\nplace_on_cut_upper: " << (m_place_on_cut_upper ? "TRUE" : "FALSE")
+               << "\nplace_on_cut_lower: " << (m_place_on_cut_lower ? "TRUE" : "FALSE")
+               << "\nrotate_upper: " << (m_rotate_upper ? "TRUE" : "FALSE")
+               << "\nrotate_lower: " << (m_rotate_lower ? "TRUE" : "FALSE")
+               << "\nsingle_cut_surface_color: " << (m_single_cut_surface_color ? "TRUE" : "FALSE")
+               << "\ncut_origin: (" << cut_origin.x() << ", " << cut_origin.y() << ", " << cut_origin.z() << ")"
+               << "\ncut_normal: (" << cut_normal.x() << ", " << cut_normal.y() << ", " << cut_normal.z() << ")"
+               << "\ncut_euler_xyz_deg: ("
+               << (euler.x() * (180.0 / 3.14159265358979323846)) << ", "
+               << (euler.y() * (180.0 / 3.14159265358979323846)) << ", "
+               << (euler.z() * (180.0 / 3.14159265358979323846)) << ")";
+        colorcut_gizmo_log(stream.str());
+    }
+
     // deactivate CutGizmo and than perform a cut
     m_parent.reset_all_gizmos();
     // m_cut_z is the distance from the bed. Subtract possible SLA elevation.
@@ -1372,8 +1433,38 @@ void GLGizmoColorCut::perform_cut(const Selection& selection)
                             progress->cv.notify_all();
                         }
 
+                        // The coordinator's geometry backend already runs cut-time
+                        // ColorCut::IntegrationBridge::reapply_after_mesh_repair(...) for each
+                        // produced volume in the original (upright) instance frame. After that,
+                        // reset_instance_transformation()/place_on_cut may rotate the new parts.
+                        // Re-running reapply_from_single_source(...) here would compare the still-
+                        // upright source mesh against the now-reoriented target mesh, classifying
+                        // most triangles as normal-incompatible cap and destroying the colors that
+                        // were already correctly transferred at cut time. This was the cause of the
+                        // -38 degree planar regression where ~83% of triangles ended up class_4.
+                        //
+                        // Mirror the legacy path's gating: if the cut already produced preserved
+                        // appearance (which the cut-time replay just did), skip the late-frame
+                        // reapply. When single-cut-surface-color is on, recolor only the cap
+                        // triangles via the marked-triangle override which works in target space
+                        // and is therefore orientation-safe.
+                        const bool cut_has_any_preserved_appearance =
+                            any_model_part_volume_has_preserved_appearance(colorcut_result->new_objects);
+
                         Slic3r::ColorCut::ColorCutAttributeTransfer transfer;
-                        transfer.reapply_from_single_source(snapshot, *cut_mo, *colorcut_source_volume, instance_idx, colorcut_result->new_objects, m_single_cut_surface_color, {}, true);
+                        if (cut_has_any_preserved_appearance) {
+                            if (m_single_cut_surface_color) {
+                                colorcut_gizmo_log_phase("CALLING apply_uniform_color_to_marked_triangles (coordinator path)");
+                                transfer.apply_uniform_color_to_marked_triangles(snapshot, *colorcut_source_volume, colorcut_result->new_objects);
+                                colorcut_gizmo_log("apply_uniform_color_to_marked_triangles COMPLETE");
+                            } else {
+                                colorcut_gizmo_log("REAPPLY SKIPPED (coordinator path): cut-time replay already preserved appearance");
+                            }
+                        } else {
+                            colorcut_gizmo_log_phase("CALLING reapply_from_single_source (coordinator path fallback)");
+                            transfer.reapply_from_single_source(snapshot, *cut_mo, *colorcut_source_volume, instance_idx, colorcut_result->new_objects, m_single_cut_surface_color, {}, true);
+                            colorcut_gizmo_log("reapply_from_single_source COMPLETE");
+                        }
 
                         if (progress->canceled.load()) { progress->finished = true; return; }
 
@@ -1505,25 +1596,42 @@ void GLGizmoColorCut::perform_cut(const Selection& selection)
 
             colorcut_gizmo_log("Cut returned " + std::to_string(new_objects != nullptr ? new_objects->size() : 0) + " objects");
 
-            const bool groove_has_preserved_appearance =
-                cut_with_groove && new_objects != nullptr && all_model_part_volumes_have_preserved_appearance(*new_objects);
+            const bool cut_has_complete_preserved_appearance =
+                new_objects != nullptr && all_model_part_volumes_have_preserved_appearance(*new_objects);
+            const bool cut_has_any_preserved_appearance =
+                new_objects != nullptr && any_model_part_volume_has_preserved_appearance(*new_objects);
+            const bool groove_has_preserved_appearance = cut_with_groove && cut_has_complete_preserved_appearance;
+            const bool planar_has_preserved_appearance = !cut_by_contour && !cut_with_groove && cut_has_any_preserved_appearance;
             const bool use_planar_single_color_postprocess = m_single_cut_surface_color && !cut_by_contour && (try_colorcut || has_connectors);
             const bool use_groove_single_color_postprocess = m_single_cut_surface_color && cut_with_groove;
 
             colorcut_gizmo_log_phase("REAPPLY DECISION");
             {
                 std::ostringstream stream;
-                stream << "groove_has_preserved_appearance: " << (groove_has_preserved_appearance ? "TRUE" : "FALSE")
+                stream << "cut_has_complete_preserved_appearance: " << (cut_has_complete_preserved_appearance ? "TRUE" : "FALSE")
+                       << "\ncut_has_any_preserved_appearance: " << (cut_has_any_preserved_appearance ? "TRUE" : "FALSE")
+                       << "\ngroove_has_preserved_appearance: " << (groove_has_preserved_appearance ? "TRUE" : "FALSE")
+                       << "\nplanar_has_preserved_appearance: " << (planar_has_preserved_appearance ? "TRUE" : "FALSE")
                        << "\nuse_planar_single_color_postprocess: " << (use_planar_single_color_postprocess ? "TRUE" : "FALSE")
                        << "\nuse_groove_single_color_postprocess: " << (use_groove_single_color_postprocess ? "TRUE" : "FALSE");
                 colorcut_gizmo_log(stream.str());
             }
 
-            if (cut_with_groove && new_objects != nullptr)
+            if ((cut_with_groove || planar_has_preserved_appearance) && new_objects != nullptr)
                 log_cut_result_summary("groove-pre-reapply", *new_objects);
 
             if ((cut_by_contour || cut_with_groove || has_connectors || try_colorcut) && colorcut_source_volume != nullptr && new_objects != nullptr && !new_objects->empty()) {
-                if (cut_with_groove && groove_has_preserved_appearance && !use_groove_single_color_postprocess) {
+                if (planar_has_preserved_appearance && use_planar_single_color_postprocess) {
+                    colorcut_gizmo_log_phase("CALLING apply_uniform_color_to_marked_triangles");
+                    Slic3r::ColorCut::ColorCutAppearanceSnapshotBuilder snapshot_builder;
+                    Slic3r::ColorCut::ObjectAppearanceSnapshot snapshot = snapshot_builder.build(*cut_mo);
+                    Slic3r::ColorCut::ColorCutAttributeTransfer transfer;
+                    transfer.apply_uniform_color_to_marked_triangles(snapshot, *colorcut_source_volume, *new_objects);
+                    colorcut_gizmo_log("apply_uniform_color_to_marked_triangles COMPLETE");
+                    log_cut_result_summary("planar-post-marked-override", *new_objects);
+                } else if (planar_has_preserved_appearance) {
+                    colorcut_gizmo_log("REAPPLY SKIPPED: planar cut has preserved appearance");
+                } else if (cut_with_groove && groove_has_preserved_appearance && !use_groove_single_color_postprocess) {
                     colorcut_gizmo_log("REAPPLY SKIPPED: groove has preserved appearance and groove_single_color=false");
                     append_groove_debug_line("GLGizmoColorCut groove reapply skipped: preserved staged appearance");
                 } else if (cut_with_groove && groove_has_preserved_appearance && use_groove_single_color_postprocess) {

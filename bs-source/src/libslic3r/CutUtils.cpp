@@ -48,8 +48,6 @@ static void add_cut_volume(TriangleMesh &     mesh,
                            const Transform3d &cut_matrix,
                            const std::string &suffix = {},
                            ModelVolumeType    type   = ModelVolumeType::MODEL_PART,
-                           int                instance_index = -1,
-                           const ColorCut::VolumeAppearanceSnapshot *appearance_snapshot = nullptr,
                            std::optional<bool> is_from_upper = std::nullopt)
 {
     if (mesh.empty())
@@ -69,11 +67,6 @@ static void add_cut_volume(TriangleMesh &     mesh,
     if (is_from_upper.has_value())
         vol->cut_info.is_from_upper = *is_from_upper;
 
-    if (src_volume->is_model_part())
-        if (appearance_snapshot != nullptr)
-            CCIBridge::reapply_after_mesh_repair(*appearance_snapshot, *src_volume, instance_index, *vol);
-        else
-            CCIBridge::reapply_after_mesh_repair(*src_volume, instance_index, *vol);
 }
 
 static void process_volume_cut(ModelVolume *            volume,
@@ -269,33 +262,36 @@ static void process_solid_part_cut(
     CutMeshProvenance provenance;
     process_volume_cut(volume, instance_matrix, cut_matrix, attributes, upper_mesh, lower_mesh, &provenance);
 
-    std::optional<ColorCut::VolumeAppearanceSnapshot> appearance_snapshot;
-    if (volume->is_model_part())
-        appearance_snapshot = CCIBridge::capture_volume_appearance_snapshot(*volume);
-
     // Add required cut parts to the objects
 
     if (attributes.has(ModelObjectCutAttribute::CutToParts)) {
-        add_cut_volume(upper_mesh, upper, volume, cut_matrix, "_A", ModelVolumeType::MODEL_PART, -1, appearance_snapshot ? &*appearance_snapshot : nullptr, true);
-        if (!upper->volumes.empty())
+        add_cut_volume(upper_mesh, upper, volume, cut_matrix, "_A", ModelVolumeType::MODEL_PART, true);
+        if (!upper->volumes.empty()) {
             propagate_temp_cut_surface_facets(provenance.upper_facets, *volume, *upper->volumes.back());
+            CCIBridge::reapply_using_cut_provenance(*volume, *upper->volumes.back(), provenance.upper_facets);
+        }
         if (!lower_mesh.empty()) {
-            add_cut_volume(lower_mesh, upper, volume, cut_matrix, "_B", ModelVolumeType::MODEL_PART, -1, appearance_snapshot ? &*appearance_snapshot : nullptr, false);
+            add_cut_volume(lower_mesh, upper, volume, cut_matrix, "_B", ModelVolumeType::MODEL_PART, false);
             propagate_temp_cut_surface_facets(provenance.lower_facets, *volume, *upper->volumes.back());
+            CCIBridge::reapply_using_cut_provenance(*volume, *upper->volumes.back(), provenance.lower_facets);
         }
         return;
     }
 
     if (attributes.has(ModelObjectCutAttribute::KeepUpper)) {
-        add_cut_volume(upper_mesh, upper, volume, cut_matrix, {}, ModelVolumeType::MODEL_PART, -1, appearance_snapshot ? &*appearance_snapshot : nullptr, true);
-        if (!upper->volumes.empty())
+        add_cut_volume(upper_mesh, upper, volume, cut_matrix, {}, ModelVolumeType::MODEL_PART, true);
+        if (!upper->volumes.empty()) {
             propagate_temp_cut_surface_facets(provenance.upper_facets, *volume, *upper->volumes.back());
+            CCIBridge::reapply_using_cut_provenance(*volume, *upper->volumes.back(), provenance.upper_facets);
+        }
     }
 
     if (attributes.has(ModelObjectCutAttribute::KeepLower) && !lower_mesh.empty()) {
-        add_cut_volume(lower_mesh, lower, volume, cut_matrix, {}, ModelVolumeType::MODEL_PART, -1, appearance_snapshot ? &*appearance_snapshot : nullptr, false);
-        if (!lower->volumes.empty())
+        add_cut_volume(lower_mesh, lower, volume, cut_matrix, {}, ModelVolumeType::MODEL_PART, false);
+        if (!lower->volumes.empty()) {
             propagate_temp_cut_surface_facets(provenance.lower_facets, *volume, *lower->volumes.back());
+            CCIBridge::reapply_using_cut_provenance(*volume, *lower->volumes.back(), provenance.lower_facets);
+        }
     }
 }
 
@@ -437,8 +433,14 @@ const ModelObjectPtrs &Cut::perform_with_plane()
     const Transform3d    inverse_cut_matrix = cut_transformation.get_rotation_matrix().inverse() * translation_transform(-1. * cut_transformation.get_offset());
 
     for (ModelVolume *volume : mo->volumes) {
-        volume->reset_extra_facets();
-
+        // NOTE: reset_extra_facets() must run AFTER process_*_cut so that
+        // process_solid_part_cut can capture the source volume's MMU/seam/etc.
+        // appearance snapshot before it is wiped. Resetting first caused
+        // ColorCut appearance preservation to fail on tilted/vertical planar
+        // cuts: the snapshot came back empty, cut-time reapply became a no-op,
+        // and the GUI fallback then reapplied colors after place_on_cut had
+        // already reoriented the cut parts, producing horizontally-projected
+        // colors on a vertical cut.
         if (!volume->is_model_part()) {
             if (volume->cut_info.is_processed){
                 process_modifier_cut(volume, instance_matrix, inverse_cut_matrix, m_attributes, upper, lower);
@@ -449,6 +451,8 @@ const ModelObjectPtrs &Cut::perform_with_plane()
         } else if (!volume->mesh().empty()) {
             process_solid_part_cut(volume, instance_matrix, m_cut_matrix, m_attributes, upper, lower);
         }
+
+        volume->reset_extra_facets();
     }
 
     // Post-process cut parts

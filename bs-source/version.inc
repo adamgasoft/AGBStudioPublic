@@ -13,7 +13,7 @@ endif()
 
 # The build_version should start from 50 in master branch
 
-set(SLIC3R_VERSION "3.5.1.1")
+set(SLIC3R_VERSION "3.6.1.2")
 set(SLIC3R_BUILD_NUMBER "1")
 
 string(REPLACE "." "," SLIC3R_COMMA_SEPARATED_VERSION ${SLIC3R_VERSION})

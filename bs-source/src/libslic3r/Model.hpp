@@ -65,6 +65,8 @@ class TriangleSelector;
 class Preset;
 class BBLProject;
 
+struct CutMeshProvenance;
+
 class KeyStore;
 
 namespace UndoRedo {
@@ -527,7 +529,8 @@ public:
                             const Transform3d &      cut_matrix,
                             ModelObjectCutAttributes attributes,
                             TriangleMesh &           upper_mesh,
-                            TriangleMesh &           lower_mesh);
+                            TriangleMesh &           lower_mesh,
+                            CutMeshProvenance *      provenance = nullptr);
     void process_solid_part_cut(ModelVolume *            volume,
                                 const std::optional<ColorCut::VolumeAppearanceSnapshot> &appearance_snapshot,
                                 const Transform3d &      instance_matrix,

@@ -5,6 +5,9 @@
 
 #include "libslic3r/Model.hpp"
 
+#include <algorithm>
+#include <map>
+
 namespace Slic3r {
 namespace ColorCut {
 namespace IntegrationBridge {
@@ -80,6 +83,94 @@ void reapply_after_mesh_repair(const ModelVolume &source_volume, int instance_in
         return;
 
     reapply_after_mesh_repair(*snapshot, source_volume, instance_index, target_volume);
+}
+
+void reapply_using_cut_provenance(
+    const ModelVolume &source_volume,
+    ModelVolume &target_volume,
+    const std::vector<CutMeshFacetProvenance> &facet_provenance,
+    ColorCutAttributeRepository *repository)
+{
+    const size_t target_face_count = target_volume.mesh().its.indices.size();
+    if (target_face_count == 0 || facet_provenance.size() != target_face_count)
+        return;
+
+    ColorCutAttributeRepository &resolved_repository = resolve_repository(repository);
+
+    // --- Compute dominant MMU tag and dominant external color from the SOURCE volume.
+    // These are used only for new cap (cut-surface) triangles.
+    std::map<std::string, size_t> mmu_counts;
+    const size_t source_face_count = source_volume.mesh().its.indices.size();
+    for (size_t i = 0; i < source_face_count; ++i) {
+        const std::string mmu = source_volume.mmu_segmentation_facets.get_triangle_as_string(static_cast<int>(i));
+        if (!mmu.empty())
+            ++mmu_counts[mmu];
+    }
+    std::string dominant_mmu;
+    if (!mmu_counts.empty())
+        dominant_mmu = std::max_element(mmu_counts.begin(), mmu_counts.end(),
+            [](const auto &a, const auto &b) { return a.second < b.second; })->first;
+
+    const std::optional<ExternalVolumeColorData> source_color_data =
+        resolved_repository.get_volume_color_data(source_volume.id().id);
+
+    TriangleColor dominant_color;
+    dominant_color.pid = -1;
+    dominant_color.indices[0] = -1;
+    dominant_color.indices[1] = -1;
+    dominant_color.indices[2] = -1;
+    if (source_color_data.has_value()) {
+        dominant_color.pid = source_color_data->pid;
+        dominant_color.indices[0] = source_color_data->pindex;
+        dominant_color.indices[1] = source_color_data->pindex;
+        dominant_color.indices[2] = source_color_data->pindex;
+    }
+
+    // --- Reset target MMU and rebuild it index-by-index from provenance.
+    target_volume.mmu_segmentation_facets.reset();
+    target_volume.mmu_segmentation_facets.reserve(static_cast<int>(target_face_count));
+
+    ExternalVolumeColorData target_color_data;
+    bool                     write_color_data = source_color_data.has_value();
+    if (write_color_data) {
+        target_color_data.pid    = source_color_data->pid;
+        target_color_data.pindex = source_color_data->pindex;
+        TriangleColor empty_color;
+        empty_color.pid = -1;
+        empty_color.indices[0] = -1;
+        empty_color.indices[1] = -1;
+        empty_color.indices[2] = -1;
+        target_color_data.triangle_colors.assign(target_face_count, empty_color);
+    }
+
+    for (size_t triangle_index = 0; triangle_index < target_face_count; ++triangle_index) {
+        const CutMeshFacetProvenance &fp = facet_provenance[triangle_index];
+
+        // 1) New cap triangle introduced by the cut: paint with dominant MMU + color.
+        if (fp.is_cap) {
+            if (!dominant_mmu.empty())
+                target_volume.mmu_segmentation_facets.set_triangle_from_string(static_cast<int>(triangle_index), dominant_mmu);
+            if (write_color_data)
+                target_color_data.triangle_colors[triangle_index] = dominant_color;
+            continue;
+        }
+
+        // 2) Body triangle inherited from the source mesh: copy by index. This is the
+        //    critical fix - no geometry/KNN comparison, so the result is identical
+        //    regardless of the sign of the cut-plane rotation.
+        if (fp.source_facet >= 0 && fp.source_facet < static_cast<int>(source_face_count)) {
+            const std::string mmu = source_volume.mmu_segmentation_facets.get_triangle_as_string(fp.source_facet);
+            if (!mmu.empty())
+                target_volume.mmu_segmentation_facets.set_triangle_from_string(static_cast<int>(triangle_index), mmu);
+
+            if (write_color_data && static_cast<size_t>(fp.source_facet) < source_color_data->triangle_colors.size())
+                target_color_data.triangle_colors[triangle_index] = source_color_data->triangle_colors[fp.source_facet];
+        }
+    }
+
+    target_volume.mmu_segmentation_facets.shrink_to_fit();
+    if (write_color_data)
+        resolved_repository.register_volume_color_data(target_volume.id().id, std::move(target_color_data));
 }
 
 void replicate_external_volume_appearance_data(

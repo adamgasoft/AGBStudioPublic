@@ -124,6 +124,17 @@ static const TriangleAppearanceRecord *find_triangle_record(const VolumeAppearan
     return &snapshot.triangle_records[static_cast<size_t>(triangle_index)];
 }
 
+static bool triangle_record_has_appearance(const TriangleAppearanceRecord &record)
+{
+    return !record.payload.empty() || record.triangle_color_pid >= 0;
+}
+
+static const TriangleAppearanceRecord *find_triangle_record_with_appearance(const VolumeAppearanceSnapshot &snapshot, int triangle_index)
+{
+    const TriangleAppearanceRecord *record = find_triangle_record(snapshot, triangle_index);
+    return record != nullptr && triangle_record_has_appearance(*record) ? record : nullptr;
+}
+
 static std::string make_record_signature(const TriangleAppearanceRecord &record)
 {
     return record.payload + "|" + std::to_string(record.triangle_color_pid) + ":"
@@ -669,6 +680,25 @@ static std::vector<unsigned char> build_largest_planar_surface_component(
     return largest_component_mask;
 }
 
+static std::vector<unsigned char> build_marked_cut_surface_component(const ModelVolume &volume)
+{
+    std::vector<unsigned char> mask(volume.mesh().its.indices.size(), 0);
+    for (size_t triangle_index = 0; triangle_index < volume.mesh().its.indices.size(); ++triangle_index) {
+        if (!volume.exterior_facets.get_triangle_as_string(static_cast<int>(triangle_index)).empty())
+            mask[triangle_index] = 1;
+    }
+    return mask;
+}
+
+static size_t count_mask_members(const std::vector<unsigned char> &mask)
+{
+    size_t count = 0;
+    for (unsigned char value : mask)
+        if (value)
+            ++count;
+    return count;
+}
+
 static uint64_t make_edge_key(int first, int second)
 {
     if (first > second)
@@ -768,7 +798,7 @@ static const TriangleAppearanceRecord *find_nearest_source_record(
         std::unordered_map<std::string, NeighborhoodChoice> choices;
         const size_t limit = std::min(neighborhood_size, candidate_distances.size());
         for (size_t index = 0; index < limit; ++index) {
-            const TriangleAppearanceRecord *record = find_triangle_record(snapshot, candidate_distances[index].first->triangle_index);
+            const TriangleAppearanceRecord *record = find_triangle_record_with_appearance(snapshot, candidate_distances[index].first->triangle_index);
             if (record == nullptr)
                 continue;
 
@@ -801,7 +831,7 @@ static const TriangleAppearanceRecord *find_nearest_source_record(
     if (const TriangleAppearanceRecord *best_any = choose_majority_record(std::move(nearest_any_candidates), 5); best_any != nullptr)
         return best_any;
 
-    return find_triangle_record(snapshot, nearest_any->triangle_index);
+    return find_triangle_record_with_appearance(snapshot, nearest_any->triangle_index);
 }
 
 // ---------- Spatial-index accelerated nearest search ----------
@@ -887,7 +917,7 @@ static const TriangleAppearanceRecord *find_nearest_source_record_fast(
         std::unordered_map<std::string, NeighborhoodChoice> choices;
         const size_t limit = std::min(neighborhood_size, candidate_distances.size());
         for (size_t index = 0; index < limit; ++index) {
-            const TriangleAppearanceRecord *record = find_triangle_record(snapshot, candidate_distances[index].first->triangle_index);
+            const TriangleAppearanceRecord *record = find_triangle_record_with_appearance(snapshot, candidate_distances[index].first->triangle_index);
             if (record == nullptr) continue;
             NeighborhoodChoice &choice = choices[make_record_signature(*record)];
             choice.record = record;
@@ -916,7 +946,7 @@ static const TriangleAppearanceRecord *find_nearest_source_record_fast(
     if (const TriangleAppearanceRecord *best_any = choose_majority_record(nearest, std::min<size_t>(nearest.size(), 8)); best_any != nullptr)
         return best_any;
 
-    return find_triangle_record(snapshot, nearest.front().first->triangle_index);
+    return find_triangle_record_with_appearance(snapshot, nearest.front().first->triangle_index);
 }
 
 } // namespace
@@ -999,18 +1029,34 @@ void ColorCutAttributeTransfer::apply(
             return;
         }
 
-        output_volume->mmu_segmentation_facets.reset();
+        const bool provenance_has_usable_inherited_indices = std::any_of(
+            geometry_volume.provenance.triangles.begin(),
+            geometry_volume.provenance.triangles.end(),
+            [](const OutputTriangleProvenance &triangle) {
+                return std::any_of(
+                    triangle.source_triangles.begin(),
+                    triangle.source_triangles.end(),
+                    [](const SourceTriangleRef &source_ref) { return source_ref.triangle_index >= 0; });
+            });
+
+        if (provenance_has_usable_inherited_indices)
+            output_volume->mmu_segmentation_facets.reset();
         output_volume->mmu_segmentation_facets.reserve(static_cast<int>(output_volume->mesh().its.indices.size()));
 
         ExternalVolumeColorData transferred_color_data;
+        std::optional<ExternalVolumeColorData> existing_output_color_data = repository.get_volume_color_data(output_volume->id().id);
         if (external_color_data.has_value()) {
             transferred_color_data.pid = external_color_data->pid;
             transferred_color_data.pindex = external_color_data->pindex;
             transferred_color_data.triangle_colors.reserve(geometry_volume.provenance.triangles.size());
         }
 
-        bool warned_cap_mmu_fallback = false;
-        bool warned_cap_color_fallback = false;
+        size_t cut_surface_triangles = 0;
+        size_t inherited_triangles = 0;
+        size_t inherited_records_found = 0;
+        size_t inherited_records_missing = 0;
+        size_t inherited_volume_id_mismatches = 0;
+        size_t mmu_written = 0;
         for (size_t triangle_index = 0; triangle_index < geometry_volume.provenance.triangles.size(); ++triangle_index) {
             const OutputTriangleProvenance &triangle = geometry_volume.provenance.triangles[triangle_index];
             const bool treat_as_cut_surface = triangle.kind == ProvenanceTriangleKind::Cap
@@ -1018,8 +1064,10 @@ void ColorCutAttributeTransfer::apply(
 
             std::string triangle_mmu_tag;
             std::optional<TriangleColorBindingKey> triangle_binding;
+            bool inherited_record_found = false;
 
             if (treat_as_cut_surface) {
+                ++cut_surface_triangles;
                 // When uniform_cap_color is requested, skip per-triangle nearest-source
                 // lookup and always use the dominant color for the entire cap surface.
                 if (!request.uniform_cap_color) {
@@ -1035,37 +1083,24 @@ void ColorCutAttributeTransfer::apply(
                     }
                 }
 
-                if (triangle_mmu_tag.empty() && default_cap_mmu.has_value()) {
+                if (triangle_mmu_tag.empty() && default_cap_mmu.has_value())
                     triangle_mmu_tag = *default_cap_mmu;
-                    if (!warned_cap_mmu_fallback) {
-                        geometry_output.warnings.push_back({
-                            ColorCutWarningCode::FallbackColorAssignment,
-                            "ColorCut used side-level fallback MMU assignment for one or more cut-surface triangles."
-                        });
-                        warned_cap_mmu_fallback = true;
-                    }
-                }
 
-                if (!triangle_binding.has_value() && dominant_cap_binding.has_value()) {
+                if (!triangle_binding.has_value() && dominant_cap_binding.has_value())
                     triangle_binding = dominant_cap_binding;
-                    if (!warned_cap_color_fallback) {
-                        geometry_output.warnings.push_back({
-                            ColorCutWarningCode::FallbackColorAssignment,
-                            "ColorCut used side-level fallback 3MF color assignment for one or more cut-surface triangles."
-                        });
-                        warned_cap_color_fallback = true;
-                    }
-                }
             } else if (!triangle.source_triangles.empty()) {
-                const std::vector<SourceTriangleCandidate> direct_candidates = build_source_triangle_candidates(*request.object, *source_volume, request.instance_index, request.cut_matrix, triangle.source_triangles);
-                const TriangleAppearanceRecord *record = find_nearest_source_record(
-                    *source_snapshot,
-                    direct_candidates.empty() ? all_source_candidates : direct_candidates,
-                    geometry_volume.mesh,
-                    static_cast<int>(triangle_index));
-                if (record == nullptr)
-                    record = find_nearest_source_record(*source_snapshot, all_source_candidates, geometry_volume.mesh, static_cast<int>(triangle_index));
+                ++inherited_triangles;
+                const TriangleAppearanceRecord *record = nullptr;
+                for (const SourceTriangleRef &source_ref : triangle.source_triangles) {
+                    if (source_ref.volume_id != source_volume_id)
+                        ++inherited_volume_id_mismatches;
+                    if (source_ref.triangle_index >= 0)
+                        record = find_triangle_record(*source_snapshot, source_ref.triangle_index);
+                    if (record != nullptr)
+                        break;
+                }
                 if (record != nullptr) {
+                    inherited_record_found = true;
                     triangle_mmu_tag = record->payload;
                     if (record->triangle_color_pid >= 0) {
                         TriangleColorBindingKey binding;
@@ -1076,8 +1111,15 @@ void ColorCutAttributeTransfer::apply(
                 }
             }
 
-            if (!triangle_mmu_tag.empty())
+            if (inherited_record_found)
+                ++inherited_records_found;
+            else if (!treat_as_cut_surface && !triangle.source_triangles.empty())
+                ++inherited_records_missing;
+
+            if (!triangle_mmu_tag.empty()) {
                 output_volume->mmu_segmentation_facets.set_triangle_from_string(static_cast<int>(triangle_index), triangle_mmu_tag);
+                ++mmu_written;
+            }
 
             if (external_color_data.has_value()) {
                 TriangleColor color_binding;
@@ -1086,14 +1128,34 @@ void ColorCutAttributeTransfer::apply(
                     color_binding.indices[0] = triangle_binding->indices[0];
                     color_binding.indices[1] = triangle_binding->indices[1];
                     color_binding.indices[2] = triangle_binding->indices[2];
-                } else {
+                } else if (treat_as_cut_surface) {
                     color_binding.pid = external_color_data->pid;
                     color_binding.indices[0] = external_color_data->pindex;
                     color_binding.indices[1] = external_color_data->pindex;
                     color_binding.indices[2] = external_color_data->pindex;
+                } else if (!provenance_has_usable_inherited_indices && existing_output_color_data.has_value() && triangle_index < existing_output_color_data->triangle_colors.size()) {
+                    color_binding = existing_output_color_data->triangle_colors[triangle_index];
+                } else {
+                    color_binding.pid = -1;
+                    color_binding.indices[0] = -1;
+                    color_binding.indices[1] = -1;
+                    color_binding.indices[2] = -1;
                 }
                 transferred_color_data.triangle_colors.emplace_back(color_binding);
             }
+        }
+
+        {
+            std::ostringstream stream;
+            stream << "COORDINATOR PROVENANCE TRANSFER volume[" << volume_index << "] '" << output_volume->name << "'"
+                   << "\n  cut_surface_triangles=" << cut_surface_triangles
+                   << "\n  inherited_triangles=" << inherited_triangles
+                   << "\n  inherited_records_found=" << inherited_records_found
+                   << "\n  inherited_records_missing=" << inherited_records_missing
+                   << "\n  inherited_volume_id_mismatches=" << inherited_volume_id_mismatches
+                   << "\n  provenance_has_usable_inherited_indices=" << (provenance_has_usable_inherited_indices ? "TRUE" : "FALSE")
+                   << "\n  mmu_written=" << mmu_written;
+            colorcut_log(stream.str());
         }
 
         output_volume->mmu_segmentation_facets.shrink_to_fit();
@@ -1114,12 +1176,10 @@ void ColorCutAttributeTransfer::reapply_from_single_source(
     bool planar_cut_surface,
     bool groove_cut_surface) const
 {
-    // Clear colorcut.log at the start of each new reapply_from_single_source call
-    {
-        std::lock_guard<std::mutex> lock(s_colorcut_log_mutex);
-        std::ofstream out(colorcut_log_file_path(), std::ios::trunc);
-    }
-
+    // NOTE: log truncation has been moved to the gizmo entry point
+    // (GLGizmoColorCut::perform_cut) so a single colorcut.log captures the
+    // full lifecycle of one cut attempt across all paths (coordinator, legacy
+    // fallback, cut-time replay, mesh-repair replay, marked-surface override).
     colorcut_log_phase("REAPPLY FROM SINGLE SOURCE - ENTRY");
     {
         std::ostringstream stream;
@@ -1242,23 +1302,30 @@ void ColorCutAttributeTransfer::reapply_after_mesh_repair(
     transformed_target_mesh.transform(target_transform, true);
     const BoundingBoxf3 transformed_target_bbox = transformed_target_mesh.bounding_box();
     const std::vector<std::vector<int>> adjacency = uniform_cap_color ? build_triangle_adjacency(target_volume.mesh().its) : std::vector<std::vector<int>>{};
-    const std::vector<unsigned char> planar_surface_component = (uniform_cap_color && planar_cut_surface)
+    const std::vector<unsigned char> marked_cut_surface_component = (uniform_cap_color && planar_cut_surface)
+        ? build_marked_cut_surface_component(target_volume)
+        : std::vector<unsigned char>{};
+    const size_t marked_cut_surface_members = count_mask_members(marked_cut_surface_component);
+    const std::vector<unsigned char> detected_planar_surface_component = (uniform_cap_color && planar_cut_surface && marked_cut_surface_members == 0)
         ? build_largest_planar_surface_component(transformed_target_mesh, transformed_target_bbox, adjacency)
         : std::vector<unsigned char>{};
+    const std::vector<unsigned char> &planar_surface_component = marked_cut_surface_members > 0
+        ? marked_cut_surface_component
+        : detected_planar_surface_component;
+    const size_t planar_surface_component_members = count_mask_members(planar_surface_component);
+    const bool has_planar_surface_component = planar_surface_component_members > 0;
 
     colorcut_log_phase("MESH SETUP for '" + target_volume.name + "'");
     {
         std::ostringstream stream;
         stream << "target_volume offset: " << format_vec3(target_volume.get_offset())
+               << "\ntarget transform: object instance no-offset matrix + volume matrix"
                << "\ntransformed_target_bbox: " << format_bbox(transformed_target_bbox)
                << "\nsource_mesh bbox: " << format_bbox(source_mesh.bounding_box())
                << "\nadjacency built: " << (!adjacency.empty() ? "YES (" + std::to_string(adjacency.size()) + " entries)" : "NO")
-               << "\nplanar_surface_component built: " << (!planar_surface_component.empty() ? "YES" : "NO");
-        if (!planar_surface_component.empty()) {
-            size_t planar_count = 0;
-            for (auto v : planar_surface_component) if (v) ++planar_count;
-            stream << "\nplanar_surface_component members: " << planar_count << " / " << planar_surface_component.size();
-        }
+               << "\nmarked_cut_surface members: " << marked_cut_surface_members << " / " << target_volume.mesh().its.indices.size()
+               << "\nplanar_surface_component source: " << (marked_cut_surface_members > 0 ? "cut provenance markers" : "z-extreme fallback")
+               << "\nplanar_surface_component members: " << planar_surface_component_members << " / " << planar_surface_component.size();
         colorcut_log(stream.str());
     }
 
@@ -1360,11 +1427,22 @@ void ColorCutAttributeTransfer::reapply_after_mesh_repair(
 
                 const TriangleAppearanceRecord *record = nullptr;
                 int nearest_face_index = -1;
+                // When the target triangle was carried over verbatim from a source triangle
+                // (identical vertex positions), the source triangle is the authoritative
+                // answer — including the case where that source triangle had no MMU paint.
+                // Without this flag, the non-uniform path below would fall back to
+                // find_nearest_source_record_fast() and contaminate unpainted body triangles
+                // with paint from whichever painted neighbour happens to be nearest in
+                // 3-space. KNN ordering depends on float roundtrip after rotation and is
+                // not symmetric under +38° vs -38° rotations, which is why the chequer-board
+                // pattern only appears for negative angles.
+                bool exact_source_match = false;
 
                 const auto exact_match = exact_source_triangle_lookup.find(triangle_geometry_key(transformed_target_mesh.its, static_cast<int>(triangle_index)));
                 if (exact_match != exact_source_triangle_lookup.end()) {
                     nearest_face_index = exact_match->second;
-                    record = find_triangle_record(source_appearance, nearest_face_index);
+                    record = find_triangle_record_with_appearance(source_appearance, nearest_face_index);
+                    exact_source_match = true;
                 }
 
                 if (uniform_cap_color) {
@@ -1378,7 +1456,7 @@ void ColorCutAttributeTransfer::reapply_after_mesh_repair(
                         continue;
                     }
 
-                        if (planar_cut_surface && !planar_surface_component.empty() && planar_surface_component[triangle_index]) {
+                        if (planar_cut_surface && has_planar_surface_component && planar_surface_component[triangle_index]) {
                             res.cap_seed = true;
                             res.compatible_matches = 0;
                             res.classification = 2; // planar-cap
@@ -1439,16 +1517,16 @@ void ColorCutAttributeTransfer::reapply_after_mesh_repair(
                 }
 
                 Vec3d nearest_point = centroid;
-                if (record == nullptr)
+                if (record == nullptr && !exact_source_match)
                     source_indexed_mesh.squared_distance(centroid, nearest_face_index, nearest_point);
 
-                if (record == nullptr && nearest_face_index >= 0) {
+                if (record == nullptr && !exact_source_match && nearest_face_index >= 0) {
                     const Vec3d nearest_face_normal = triangle_normal(source_mesh.its, nearest_face_index);
                     if (triangle_normals_compatible(nearest_face_normal, normal))
-                        record = find_triangle_record(source_appearance, nearest_face_index);
+                        record = find_triangle_record_with_appearance(source_appearance, nearest_face_index);
                 }
 
-                if (record == nullptr) {
+                if (record == nullptr && !exact_source_match) {
                     record = find_nearest_source_record_fast(
                         source_appearance,
                         source_candidates,
@@ -1642,7 +1720,7 @@ void ColorCutAttributeTransfer::reapply_after_mesh_repair(
             if (allow_cleanup_propagation) {
                 for (size_t triangle_index = 0; triangle_index < results.size(); ++triangle_index) {
                     TriangleResult &result = results[triangle_index];
-                    if (planar_cut_surface && !planar_surface_component.empty() && !planar_surface_component[triangle_index])
+                    if (planar_cut_surface && has_planar_surface_component && !planar_surface_component[triangle_index])
                         continue;
                     if (!result.cap_seed && result.compatible_matches <= 2 && is_dominant_result(result)) {
                         result.cap_seed = true;
@@ -1717,7 +1795,7 @@ void ColorCutAttributeTransfer::reapply_after_mesh_repair(
 
             auto should_absorb_to_cap_region = [&](size_t triangle_index) {
                 const TriangleResult &result = results[triangle_index];
-                if (planar_cut_surface && !planar_surface_component.empty() && !planar_surface_component[triangle_index])
+                if (planar_cut_surface && has_planar_surface_component && !planar_surface_component[triangle_index])
                     return false;
                 if (result.cap_seed || is_dominant_result(result) || result.compatible_matches > 2)
                     return false;

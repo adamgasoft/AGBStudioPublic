@@ -2651,13 +2651,12 @@ void cut_mesh
     Matrix3d matrix;
     matrix.setIdentity();
     Geometry::rotation_from_two_vectors(plane_normal, { 0.0, 0.0, 1.0 }, axis, phi, &matrix);
-    Vec3d angles = Geometry::extract_euler_angles(matrix);
 
     movement = matrix * movement;
     Transform3d transfo;
     transfo.setIdentity();
     transfo.translate(movement);
-    transfo.rotate(Eigen::AngleAxisd(angles(2), Vec3d::UnitZ()) * Eigen::AngleAxisd(angles(1), Vec3d::UnitY()) * Eigen::AngleAxisd(angles(0), Vec3d::UnitX()));
+    transfo.rotate(matrix);
     
     indexed_triangle_set mesh_temp = mesh;
     its_transform(mesh_temp, transfo);
