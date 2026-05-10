@@ -1,5 +1,4 @@
 #include "AboutDialog.hpp"
-#include "AGBLockerStartup.hpp"
 #include "I18N.hpp"
 
 #include "libslic3r/Utils.hpp"
@@ -8,31 +7,11 @@
 #include "MainFrame.hpp"
 #include "format.hpp"
 #include "Widgets/Button.hpp"
-#include "AGBLockerTrial.hpp"
-#include "libslic3r/Time.hpp"
 
 #include <wx/clipbrd.h>
 
 namespace Slic3r {
 namespace GUI {
-
-namespace {
-
-wxString activation_end_date_text()
-{
-    AGBLocker::TrialState state;
-    if (!AGBLocker::load_state(*wxGetApp().app_config, state))
-        return _L("Not activated");
-
-    const AGBLocker::MachineFingerprint fingerprint = AGBLocker::build_machine_fingerprint();
-    const AGBLocker::ValidationResult validation = AGBLocker::validate_state(state, fingerprint, Utils::get_current_time_utc());
-    if (validation.status != AGBLocker::TrialStatus::Active)
-        return _L("Not activated");
-
-    return state.expires_at.empty() ? _L("No expiration") : wxString::FromUTF8(state.expires_at);
-}
-
-}
 
 AboutDialogLogo::AboutDialogLogo(wxWindow* parent)
     : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize)
@@ -279,20 +258,6 @@ AboutDialog::AboutDialog()
         version->SetForegroundColour(wxColour("#FFFFFD"));
         version->SetBackgroundColour(wxColour("#00AF42"));
         vesizer->Add(version, 0, wxALL | wxALIGN_CENTER_HORIZONTAL, FromDIP(5));
-        wxStaticText* activation = new wxStaticText(this, wxID_ANY,
-            wxString::Format(_L("Activation end date: %s"), activation_end_date_text()),
-            wxDefaultPosition, wxDefaultSize);
-        activation->SetFont(Label::Body_12);
-        activation->SetForegroundColour(wxColour("#FFFFFD"));
-        activation->SetBackgroundColour(wxColour("#00AF42"));
-        vesizer->Add(activation, 0, wxALL | wxALIGN_CENTER_HORIZONTAL, FromDIP(5));
-        Button* activate_button = new Button(this, _L("Activate"));
-        activate_button->Bind(wxEVT_BUTTON, [this, activation](wxCommandEvent&) {
-            show_agb_locker_activation_dialog(this);
-            activation->SetLabel(wxString::Format(_L("Activation end date: %s"), activation_end_date_text()));
-            Layout();
-        });
-        vesizer->Add(activate_button, 0, wxALL | wxALIGN_CENTER_HORIZONTAL, FromDIP(5));
 #if BBL_INTERNAL_TESTING
         wxString plugin_version = wxString::Format("Plugin Version: %s", wxGetApp().getAgent() ? wxGetApp().getAgent()->get_version() : "");
         wxStaticText *plugin_version_text = new wxStaticText(this, wxID_ANY, plugin_version, wxDefaultPosition, wxDefaultSize);

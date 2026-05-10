@@ -1,6 +1,5 @@
 #include "libslic3r/Technologies.hpp"
 #include "GUI_App.hpp"
-#include "AGBLockerStartup.hpp"
 #include "GUI_Init.hpp"
 #include "GUI_ObjectList.hpp"
 #include "GUI_Factories.hpp"
@@ -3273,11 +3272,6 @@ bool GUI_App::on_init_inner()
 #ifdef __WINDOWS__
     mainframe->topbar()->SaveNormalRect();
 #endif
-    if (!enforce_agb_locker_startup_activation(mainframe)) {
-        delete scrn;
-        return false;
-    }
-
     mainframe->Show(true);
     BOOST_LOG_TRIVIAL(info) << "main frame firstly shown";
 

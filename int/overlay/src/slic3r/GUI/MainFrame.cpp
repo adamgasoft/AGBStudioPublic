@@ -1,5 +1,4 @@
 #include "MainFrame.hpp"
-#include "AGBLockerStartup.hpp"
 #include "GLToolbar.hpp"
 #include <wx/panel.h>
 #include <wx/notebook.h>
@@ -2570,10 +2569,6 @@ static wxMenu* generate_help_menu()
 #endif
     // Show Beginner's Tutorial
     append_menu_item(helpMenu, wxID_ANY, _L("Setup Wizard"), _L("Setup Wizard"), [](wxCommandEvent &) {wxGetApp().ShowUserGuide();});
-    append_menu_item(helpMenu, wxID_ANY, _L("Activate AGBStudio"), _L("Enter a new activation key"), [](wxCommandEvent&) {
-        show_agb_locker_activation_dialog(wxGetApp().mainframe);
-    });
-
     helpMenu->AppendSeparator();
     // Open Config Folder
     append_menu_item(helpMenu, wxID_ANY, _L("Show Configuration Folder"), _L("Show Configuration Folder"),

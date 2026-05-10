@@ -90,10 +90,6 @@ set(SLIC3R_GUI_SOURCES
     GUI/MixedFilamentDialog.hpp
     GUI/AboutDialog.cpp
     GUI/AboutDialog.hpp
-    GUI/AGBLockerTrialDialog.cpp
-    GUI/AGBLockerTrialDialog.hpp
-    GUI/AGBLockerStartup.cpp
-    GUI/AGBLockerStartup.hpp
     GUI/NetworkTestDialog.cpp
     GUI/NetworkTestDialog.hpp
     GUI/AuxiliaryDialog.cpp
@@ -695,13 +691,7 @@ if (UNIX AND NOT APPLE)
 endif ()
 
 add_library(libslic3r_gui STATIC ${SLIC3R_GUI_SOURCES})
-target_sources(libslic3r_gui PRIVATE
-    ../ag/locker/AGBLockerTrial.cpp
-    ../ag/locker/AGBLockerTrial.hpp
-    ../ag/locker/AGBLockerActivationClient.cpp
-    ../ag/locker/AGBLockerActivationClient.hpp
-)
-target_include_directories(libslic3r_gui PRIVATE Utils ../ag/locker)
+target_include_directories(libslic3r_gui PRIVATE Utils)
 
 if (WIN32)
     target_include_directories(libslic3r_gui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../deps/WebView2/include)
